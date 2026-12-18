@@ -89,8 +89,23 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-### Run Tests & Cache Hit-Rate Benchmark
+### Run Tests, Cache Hit-Rate Benchmark & 15-Scenario Golden Eval
 
 ```bash
+# Run full automated test suite (7 Bad Cases + Cache Benchmark + SSE Runtime + Sandbox + 15-Case Eval)
 PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+# Run standalone 15-scenario Golden Dataset Eval Scorecard
+PYTHONPATH=src python3 -m tiered_context_memory.eval_runner
+
+# Build & run isolated non-root container
+docker build -t jarvis-2-runtime . && docker run --rm jarvis-2-runtime
 ```
+
+---
+
+## v0.2 Runtime Capabilities (Managed-Agent Architecture)
+
+- **Hand-Brain Separation Sandbox (`sandbox.py`)**: Per-tool risk policies (`read_only` vs `write_or_external` Fail-Closed human approval token), Vault-style secret env stripping, binary allowlist, wall-clock timeout circuit-breaker (`process.kill()`), plus hardened `DockerSandboxExecutor` (`--read-only --network none --pids-limit 64`).
+- **Async SSE Stateful Runtime Gateway (`server.py`)**: Zero-dependency `asyncio` HTTP/1.1 + Server-Sent Events endpoint (`POST /v1/sessions/{id}/responses`, `GET /v1/sessions/{id}/state`) emitting structured `tool.approval_required`, `memory.assembled`, `prefix_cache.metrics`, and `response.completed` frames.
+- **15-Scenario Golden Dataset Eval Harness (`eval_runner.py`)**: End-to-end automated scorecard verifying bilingual constraint survival, versioned entity conflict resolution, Prefix-Cache hit-rate lift across all 3 placement policies, sandbox guardrails, blob offloading, and SQLite cold-restart determinism.
