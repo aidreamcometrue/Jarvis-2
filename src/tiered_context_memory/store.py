@@ -39,6 +39,7 @@ class SQLiteMemoryStore:
                     compacted_upto_seq INTEGER NOT NULL DEFAULT 0,
                     last_epoch_id INTEGER NOT NULL DEFAULT 0,
                     last_seq INTEGER NOT NULL DEFAULT 0,
+                    externalized_upto_epoch INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
@@ -104,6 +105,15 @@ class SQLiteMemoryStore:
                 );
                 """
             )
+            # Lightweight idempotent migration for pre-v0.3 databases
+            cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(sessions)").fetchall()
+            }
+            if "externalized_upto_epoch" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN externalized_upto_epoch INTEGER NOT NULL DEFAULT 0"
+                )
 
     def close(self) -> None:
         self._conn.close()
@@ -114,8 +124,8 @@ class SQLiteMemoryStore:
         with self._conn:
             self._conn.execute(
                 """
-                INSERT OR IGNORE INTO sessions(session_id, compacted_upto_seq, last_epoch_id, last_seq, created_at, updated_at)
-                VALUES (?, 0, 0, 0, ?, ?)
+                INSERT OR IGNORE INTO sessions(session_id, compacted_upto_seq, last_epoch_id, last_seq, externalized_upto_epoch, created_at, updated_at)
+                VALUES (?, 0, 0, 0, 0, ?, ?)
                 """,
                 (session_id, now, now),
             )
@@ -124,6 +134,70 @@ class SQLiteMemoryStore:
             (session_id,),
         ).fetchone()
         return int(row["compacted_upto_seq"]), int(row["last_epoch_id"]), int(row["last_seq"])
+
+    def get_externalized_upto_epoch(self, session_id: str) -> int:
+        self.ensure_session(session_id)
+        row = self._conn.execute(
+            "SELECT externalized_upto_epoch FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        return int(row["externalized_upto_epoch"])
+
+    def set_externalized_upto_epoch(self, session_id: str, epoch_id: int) -> None:
+        now = time.time()
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE sessions
+                SET externalized_upto_epoch = MAX(externalized_upto_epoch, ?), updated_at = ?
+                WHERE session_id = ?
+                """,
+                (epoch_id, now, session_id),
+            )
+
+    def get_frozen_summary(self, session_id: str, epoch_id: int) -> FrozenSummaryBlock | None:
+        row = self._conn.execute(
+            """
+            SELECT epoch_id, start_seq, end_seq, summary_text, tokens, created_at
+            FROM frozen_summaries
+            WHERE session_id = ? AND epoch_id = ?
+            """,
+            (session_id, epoch_id),
+        ).fetchone()
+        if not row:
+            return None
+        return FrozenSummaryBlock(
+            epoch_id=int(row["epoch_id"]),
+            start_seq=int(row["start_seq"]),
+            end_seq=int(row["end_seq"]),
+            summary_text=row["summary_text"],
+            tokens=int(row["tokens"]),
+            created_at=float(row["created_at"]),
+        )
+
+    def load_turns_range(self, session_id: str, start_seq: int, end_seq: int) -> list[Message]:
+        """Recover archived raw turns from SQLite even after compaction or summary externalization."""
+        rows = self._conn.execute(
+            """
+            SELECT seq, role, content, tokens, created_at, metadata_json, offloaded_blob_id
+            FROM messages
+            WHERE session_id = ? AND seq >= ? AND seq <= ?
+            ORDER BY seq ASC
+            """,
+            (session_id, start_seq, end_seq),
+        ).fetchall()
+        return [
+            Message(
+                seq=int(r["seq"]),
+                role=r["role"],
+                content=r["content"],
+                tokens=int(r["tokens"]),
+                created_at=float(r["created_at"]),
+                metadata=json.loads(r["metadata_json"]),
+                offloaded_blob_id=r["offloaded_blob_id"],
+            )
+            for r in rows
+        ]
 
     def append_message(
         self,

@@ -57,6 +57,7 @@ class TieredContextManager:
 
         self._deque: deque[Message] = deque()
         self._frozen_summaries: list[FrozenSummaryBlock] = []
+        self._externalized_upto_epoch: int = 0
         self._entities: dict[str, EntityRecord] = {}
         self._pinned_epoch_entities: dict[str, EntityRecord] = {}
         self._compaction_task: asyncio.Task[None] | None = None
@@ -68,6 +69,7 @@ class TieredContextManager:
     def _restore_from_store(self) -> None:
         self.store.ensure_session(self.session_id)
         self._frozen_summaries = self.store.load_frozen_summaries(self.session_id)
+        self._externalized_upto_epoch = self.store.get_externalized_upto_epoch(self.session_id)
         self._deque = deque(self.store.load_active_messages(self.session_id))
         self._entities = self.store.load_entities(self.session_id)
         self._pinned_epoch_entities = dict(self._entities)
@@ -87,6 +89,46 @@ class TieredContextManager:
     def entities(self) -> dict[str, EntityRecord]:
         return dict(self._entities)
 
+    @property
+    def externalized_upto_epoch(self) -> int:
+        return self._externalized_upto_epoch
+
+    def retrieve_epoch(self, epoch_id: int) -> FrozenSummaryBlock | None:
+        return self.store.get_frozen_summary(self.session_id, epoch_id)
+
+    def retrieve_turns(self, start_seq: int, end_seq: int) -> list[Message]:
+        return self.store.load_turns_range(self.session_id, start_seq, end_seq)
+
+    def _visible_summary_tokens(self) -> int:
+        externalized = [b for b in self._frozen_summaries if b.epoch_id <= self._externalized_upto_epoch]
+        visible = [b for b in self._frozen_summaries if b.epoch_id > self._externalized_upto_epoch]
+        ptr = self.aligner.format_externalized_pointer(externalized)
+        ptr_tokens = self.tokenizer.count_message(ptr["role"], ptr["content"]) if ptr else 0
+        return ptr_tokens + sum(b.tokens for b in visible)
+
+    def _maybe_externalize_summaries(self) -> None:
+        """Batch-externalize oldest frozen summary epochs when visible summaries exceed cap."""
+        max_sum = self.budget.max_summary_tokens
+        low_sum = self.budget.low_summary_tokens
+        visible = [b for b in self._frozen_summaries if b.epoch_id > self._externalized_upto_epoch]
+        if not visible:
+            return
+        if sum(b.tokens for b in visible) <= max_sum:
+            return
+
+        new_upto = self._externalized_upto_epoch
+        remaining = list(visible)
+        while remaining and sum(b.tokens for b in remaining) > low_sum:
+            # Keep newest epoch visible if it fits inside max_sum by itself
+            if len(remaining) == 1 and remaining[0].tokens <= max_sum:
+                break
+            popped = remaining.pop(0)
+            new_upto = popped.epoch_id
+
+        if new_upto > self._externalized_upto_epoch:
+            self.store.set_externalized_upto_epoch(self.session_id, new_upto)
+            self._externalized_upto_epoch = new_upto
+
     def _current_seq(self) -> int:
         if self._deque:
             return self._deque[-1].seq
@@ -96,7 +138,7 @@ class TieredContextManager:
 
     def _active_context_tokens(self) -> int:
         sys_tokens = self.tokenizer.count_message("system", self.system_prompt)
-        summary_tokens = sum(b.tokens for b in self._frozen_summaries)
+        summary_tokens = self._visible_summary_tokens()
         deque_tokens = sum(m.tokens for m in self._deque)
         return sys_tokens + summary_tokens + deque_tokens
 
@@ -203,9 +245,7 @@ class TieredContextManager:
         if max_compactable <= 0:
             return []
 
-        sys_and_summary = self.tokenizer.count_message("system", self.system_prompt) + sum(
-            b.tokens for b in self._frozen_summaries
-        )
+        sys_and_summary = self.tokenizer.count_message("system", self.system_prompt) + self._visible_summary_tokens()
         remaining_tokens = sys_and_summary + sum(m.tokens for m in snapshot)
         selected: list[Message] = []
 
@@ -264,6 +304,7 @@ class TieredContextManager:
             self._frozen_summaries.append(block)
             while self._deque and self._deque[0].seq <= end_seq:
                 self._deque.popleft()
+            self._maybe_externalize_summaries()
             self._pinned_epoch_entities = self._get_live_entities()
             self.stats.succeeded += 1
             self.stats.last_error = None
@@ -276,4 +317,5 @@ class TieredContextManager:
             active_entities=self._get_live_entities(),
             budget=self.budget,
             pinned_epoch_entities=self._pinned_epoch_entities,
+            externalized_upto_epoch=self._externalized_upto_epoch,
         )

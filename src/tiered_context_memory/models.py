@@ -68,6 +68,23 @@ class EntityRecord:
     ttl_turns: int | None = None  # None = never decays
 
 
+class ContextBudgetExceededError(ValueError):
+    """Raised when mandatory context (system + pinned KV + latest message) cannot fit within hard budget."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        mandatory_tokens: int,
+        input_budget: int,
+        breakdown: dict[str, int] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.mandatory_tokens = mandatory_tokens
+        self.input_budget = input_budget
+        self.breakdown = breakdown or {}
+
+
 @dataclass(slots=True)
 class ContextBudget:
     """Hysteresis token budget to avoid per-turn compaction and prefix-cache thrashing."""
@@ -79,6 +96,8 @@ class ContextBudget:
     min_compact_batch: int = 2
     max_single_message_tokens: int = 1000
     kv_reserve_tokens: int = 400
+    output_reserve_tokens: int = 0
+    summary_budget_ratio: float = 0.45
     placement_policy: CachePlacementPolicy = CachePlacementPolicy.BEFORE_LATEST_USER
 
     def __post_init__(self) -> None:
@@ -90,6 +109,22 @@ class ContextBudget:
             raise ValueError("min_recent_turns must be >= 1")
         if self.min_compact_batch < 1:
             raise ValueError("min_compact_batch must be >= 1")
+        if not (0 <= self.output_reserve_tokens < self.hard_max_tokens):
+            raise ValueError("output_reserve_tokens must satisfy 0 <= output_reserve_tokens < hard_max_tokens")
+        if not (0.0 < self.summary_budget_ratio <= 0.8):
+            raise ValueError("summary_budget_ratio must satisfy 0.0 < summary_budget_ratio <= 0.8")
+
+    @property
+    def input_budget_tokens(self) -> int:
+        return self.hard_max_tokens - self.output_reserve_tokens
+
+    @property
+    def max_summary_tokens(self) -> int:
+        return max(1, int(self.input_budget_tokens * self.summary_budget_ratio))
+
+    @property
+    def low_summary_tokens(self) -> int:
+        return max(0, self.max_summary_tokens // 2)
 
 
 @dataclass(slots=True)
@@ -104,8 +139,12 @@ class AssembledPrompt:
     volatile_tail_tokens: int
     degraded: bool = False
     dropped_turn_seqs: list[int] = field(default_factory=list)
+    dropped_kv_keys: list[str] = field(default_factory=list)
+    externalized_epoch_ids: list[int] = field(default_factory=list)
     active_kv_count: int = 0
     frozen_epoch_count: int = 0
+    input_budget_tokens: int = 0
+    mandatory_tokens: int = 0
 
 
 @dataclass(slots=True)

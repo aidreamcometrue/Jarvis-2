@@ -104,6 +104,31 @@ docker build -t jarvis-2-runtime . && docker run --rm jarvis-2-runtime
 
 ---
 
+## v0.3 Long-Horizon Budget Fix & Explicit Overflow Guard
+
+Previously (`50b7751`), `frozen_summaries` accumulated without a prompt cap: in a 64-turn synthetic replay (`hard_max_tokens=1800`), all three tiered layouts first exceeded budget at turn 35 (**30 over-budget turns**, peak `3,443–3,469` est. tokens).
+
+**v0.3 fixes this structurally:**
+1. **Bounded Summary Hysteresis + Recoverable Externalization (`externalized_upto_epoch`)**: Caps visible frozen epochs via `summary_budget_ratio` (default `0.45` of `input_budget_tokens`) and batch-externalizes older epochs into a compact SQLite pointer stub (`retrieve_epoch(id)` / `retrieve_turns(start, end)`), persisting the watermark across cold restarts (with idempotent pre-v0.3 SQLite migration).
+2. **Reserved Floor & Fail-Loud Mandatory Overflow (`ContextBudgetExceededError`)**: Supports explicit `output_reserve_tokens`, preserves all `pinned` constraints ahead of non-pinned KV/history/pointer trimming, and raises `ContextBudgetExceededError` with token breakdown if mandatory context (`system + pinned_kv + latest_message`) itself cannot fit.
+
+### Verified Before/After (64-Turn Synthetic Control, `hard_max_tokens=1800`, No Provider Calls)
+
+> **Honesty note**: Local token estimates + exact-message adjacent prefix simulator only. Live model quality, compression overhead, provider KV caching behavior, real billing, and latency are **not measured** here.
+
+| Strategy | Warm Reuse (v0.2 → v0.3) | Total Input (v0.2 → v0.3) | Peak Tokens (v0.2 → v0.3) | Over-Budget Turns (v0.2 → v0.3) |
+|---|---:|---:|---:|---:|
+| `repo_rolling` (baseline) | `2.3%` | `76,300` | `2,303` | `15` |
+| `full_history` (unbounded) | `97.0%` | `112,384` | `3,457` | `31` |
+| `budget_window` (drop pairs) | `34.4%` | `85,600` | `1,783` | `0` |
+| `before_latest_user` | `91.8%` → **`77.6%`** | `112,013` → **`47,116`** | `3,443` → **`1,024`** | `30` → **`0`** |
+| `trailing_state` | `92.4%` → **`80.8%`** | `112,013` → **`47,116`** | `3,443` → **`1,024`** | `30` → **`0`** |
+| `epoch_pinned` | `91.6%` → **`77.9%`** | `113,128` → **`48,287`** | `3,469` → **`1,050`** | `30` → **`0`** |
+
+*(At 18 turns, all three tiered layouts remain unchanged at `81.3% / 86.1% / 81.3%`, mean `82.9%` vs `7.4%` rolling baseline and `90.0%` raw full history. At 128 turns, all three stay strictly bounded: `warm_reuse = 77.9% / 81.0% / 78.5%`, `peak = 1,024 / 1,024 / 1,050`, `over_budget = 0`.)*
+
+---
+
 ## v0.2 Runtime Capabilities (Managed-Agent Architecture)
 
 - **Hand-Brain Separation Sandbox (`sandbox.py`)**: Per-tool risk policies (`read_only` vs `write_or_external` Fail-Closed human approval token), Vault-style secret env stripping, binary allowlist, wall-clock timeout circuit-breaker (`process.kill()`), plus hardened `DockerSandboxExecutor` (`--read-only --network none --pids-limit 64`).
